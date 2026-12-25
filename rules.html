@@ -52,12 +52,14 @@ $m["src/pay-engine.mjs"] = (() => { const $e = {};
 // This is a configurable gross-pay estimator, not a statutory payroll engine.
 const MINUTE = 60_000;
 const DAY = 86_400_000;
-const DENOM = 600_000n;
+const UNIT = 1_000_000n, DENOM = 60n * UNIT; // pay per hour is counted in millionths of a cent, which keeps every rate exact
 const COMPONENTS = ["base", "overtime", "premium", "bonus", "leave"];
 const blank = () => ({ base: 0n, overtime: 0n, premium: 0n, bonus: 0n, leave: 0n });
 const divide = (v, by) => (v + by / 2n) / by;
 const round = v => divide(v, DENOM);
 const formats = new Map();
+/** An hourly rate times a multiplier in basis points, in millionths of a cent. Rates can have parts of a cent, like $24.0385 for a salary turned into an hourly rate. */
+const times = (rateCents, bps) => BigInt(Math.round(rateCents * 100)) * BigInt(bps);
 
 function need(ok, message) {
   if (!ok) throw new RangeError(message);
@@ -65,6 +67,10 @@ function need(ok, message) {
 function integer(n, name, min = 0, max = Number.MAX_SAFE_INTEGER) {
   need(Number.isSafeInteger(n) && n >= min && n <= max, `Invalid ${name}`);
   return n;
+}
+/** Cents per hour, with up to two decimals. */
+function hourlyRate(n, name) {
+  need(typeof n === "number" && n >= 0 && n <= 100_000_000 && Math.round(n * 100) / 100 === n, `Invalid ${name}`);
 }
 /** Checked days, because the same few come back thousands of times in one report. */
 const stamps = new Map();
@@ -150,7 +156,7 @@ function inWindow(clock, start, end) {
 }
 function validateRules(rule) {
   need(rule && typeof rule.version === "string" && rule.version, "Rule version is required");
-  integer(rule.rateCents, "hourly rate", 0, 100_000_000);
+  hourlyRate(rule.rateCents, "hourly rate");
   for (const name of ["dailyOvertime", "weeklyOvertime", "seventhDayOvertime"]) {
     const tiers = rule[name] ?? [];
     need(Array.isArray(tiers), `Invalid ${name}`);
@@ -174,6 +180,11 @@ function validateRules(rule) {
     integer(rule.shortRest.multiplierBps, "short rest multiplier", 10_001, 100_000);
     for (const k of ["only", "nextDay", "apart"]) need([undefined, true, false].includes(rule.shortRest[k]), "Invalid short rest setting");
   }
+  if (rule.weeklyRest !== undefined) {
+    integer(rule.weeklyRest?.minutes, "hours off in a row each week", 60, 5760);
+    integer(rule.weeklyRest.multiplierBps, "weekly rest multiplier", 10_001, 100_000);
+  }
+  need([undefined, true, false].includes(rule.tipTopUp), "Invalid setting for tips below the minimum wage");
   need(rule.roundMinutes === undefined || [5, 6, 10, 15].includes(rule.roundMinutes), "Clock rounding must be 5, 6, 10 or 15 minutes");
   if (rule.workPeriod !== undefined) {
     integer(rule.workPeriod?.days, "days in a work period", 7, 28);
@@ -190,6 +201,7 @@ function validateRules(rule) {
     need([undefined, true, false].includes(p.perShift), "Invalid premium shift setting");
     need([undefined, true, false].includes(p.orOvertime), "Invalid setting for a premium on overtime hours");
     need([undefined, true, false].includes(p.notOvertime), "Invalid setting for a premium on overtime hours");
+    need([undefined, true, false].includes(p.apart), "Invalid setting for a premium and overtime limits");
     need([undefined, "shift", "hours"].includes(p.most), "Invalid setting for most of a shift");
     if (p.weekendRow !== undefined) {
       need((p.week || p.weekdays) && !p.dates && !p.perShift, "Weekends in a row need the days of a weekend");
@@ -225,10 +237,10 @@ function multiplier(tiers, minutes) {
   for (const t of tiers ?? []) if (minutes >= t.afterMinutes) r = t.multiplierBps;
   return r;
 }
-/** Hourly premium in 1/10,000 of a cent. A percentage is taken from the base rate. */
+/** Hourly premium in millionths of a cent. A percentage is taken from the base rate. */
 /** Whether overtime can depend on the average hourly pay of the whole work period. */
 const usesAverage = rule => rule?.overtimeBase === "regularRate" || rule?.overtimeBase === "higher";
-const hourly = (p, rule) => p.percentBps === undefined ? BigInt(p.addCents) * 10_000n : BigInt(rule.rateCents) * BigInt(p.percentBps);
+const hourly = (p, rule) => p.percentBps === undefined ? BigInt(p.addCents) * UNIT : times(rule.rateCents, p.percentBps);
 /** Whether a local time falls on one of the dates of p, when they start datesFrom minutes after midnight, or before it (-60 is 11 PM the evening before), and last datesFor minutes. */
 function onDates(p, point) {
   const into = point.clock - (p.datesFrom ?? 0), length = p.datesFor ?? 1440;
@@ -331,7 +343,7 @@ function together(found, rule) {
 }
 /** Leaves out the premiums that aren't paid on an hour at time and a half or more, whether that's for overtime, a holiday or a weekend in a row. */
 function allowed(found, rule, rate) {
-  const large = rate >= 15_000 || found.some(p => (p.dates || p.weekendRow) && !p.notOvertime && hourly(p, rule) * 2n >= BigInt(rule.rateCents) * 10_000n);
+  const large = rate >= 15_000 || found.some(p => (p.dates || p.weekendRow) && !p.notOvertime && hourly(p, rule) * 2n >= times(rule.rateCents, 10_000));
   return large ? found.filter(p => !p.notOvertime) : found;
 }
 /** What a minute gets on top: its premiums p and its multiplier, factor. rate is the most that the hour or its shift is multiplied by. `either` says which one is paid where a premium and overtime exclude each other. */
@@ -341,7 +353,7 @@ function extrasAt(possible, rule, point, factor, rate, paid) {
   const found = allowed(there, rule, rate), all = together(found, rule);
   if (factor === 10_000 || !found.some(p => p.orOvertime)) return { p: all, factor };
   const rest = together(found.filter(p => !p.orOvertime), rule), sum = list => list.reduce((v, p) => v + hourly(p, rule), 0n);
-  return sum(all) > sum(rest) + BigInt(rule.rateCents) * BigInt(factor - 10_000) ? { p: all, factor: 10_000, either: "premium" } : { p: rest, factor, either: "overtime" };
+  return sum(all) > sum(rest) + times(rule.rateCents, factor - 10_000) ? { p: all, factor: 10_000, either: "premium" } : { p: rest, factor, either: "overtime" };
 }
 /** The nearest rounding step on the local clock. Halfway goes up. */
 function rounded(t, step, zone) {
@@ -362,14 +374,22 @@ function prepared(shift, zone) {
   const snap = t => rounded(t, rule.roundMinutes, zone);
   return { ...shift, rule, start: snap(shift.start), end: snap(shift.end), breaks: shift.breaks.map(b => ({ start: snap(b.start), end: snap(b.end) })).filter(b => b.end > b.start) };
 }
+/** Whether the clock was already at dayStart earlier on the same date, before it went back an hour. */
+function begunBefore(point, at, dayStart, zone) {
+  const before = at - (point.clock + 1) * MINUTE;
+  if (local(before, zone).day !== point.day) return false; // no hour came twice today so far
+  for (let t = at - MINUTE; t > before; t -= MINUTE) if (local(t, zone).clock >= dayStart) return true;
+  return false;
+}
 /** The work day a local time belongs to, when work days start at dayStart instead of midnight. */
-const workdayOf = (point, dayStart) => point.clock < dayStart ? { day: plusDays(point.day, -1), weekday: (point.weekday + 6) % 7 } : point;
+const workdayOf = (point, dayStart, at, zone) => point.clock < dayStart && !begunBefore(point, at, dayStart, zone) ? { day: plusDays(point.day, -1), weekday: (point.weekday + 6) % 7 } : point;
 /** The local day that all of a shift goes on (job.shiftDay). Null when its hours stay on the days they were worked. */
 const homeOf = (shift, job) => job.shiftDay === "start" ? local(shift.start, job.timeZone) : job.shiftDay === "end" ? local(shift.end - MINUTE, job.timeZone) : null;
 /** Finds the work day of a moment in the shift. With job.shiftDay or dailyBasis "shift" all of the shift has the same one. */
 function workdayIn(shift, job) {
   const dayStart = shift.rule.workdayStart ?? 0, whole = homeOf(shift, job) ?? (shift.rule.dailyBasis === "shift" ? local(shift.start, job.timeZone) : null);
-  return whole ? () => workdayOf(whole, dayStart) : point => workdayOf(point, dayStart);
+  const at = job.shiftDay === "end" ? shift.end - MINUTE : shift.start;
+  return whole ? () => workdayOf(whole, dayStart, at, job.timeZone) : (point, t) => workdayOf(point, dayStart, t, job.timeZone);
 }
 /** Counts worked minutes in a row, and in 24-hour windows, for rule.dailyBasis. Takes shifts in order of time. */
 function dailyCounts() {
@@ -411,6 +431,33 @@ function shortRests(shifts, clocked, zone) {
   });
   return found;
 }
+/** The instant a local day begins, given as its dayStamp. */
+const midnight = (stamp, zone) => { const p = local(stamp, zone), t = stamp - (dayStamp(p.day) + p.clock * MINUTE - stamp), q = local(t, zone); return t - (dayStamp(q.day) + q.clock * MINUTE - stamp); };
+/**
+ * The hours to pay more because a week had no long enough time off (rule.weeklyRest): [{shift, day, rest, minutes}]. `stints` are the
+ * stretches worked, each with the week it's in and whether it's paid that much already, and `shifts` all shifts around them in order of time.
+ */
+function shortWeeks(stints, shifts, zone) {
+  const found = new Map(), weeks = new Map();
+  for (const s of stints) weeks.set(s.week, [...weeks.get(s.week) ?? [], s]);
+  for (const [week, list] of weeks) {
+    const rest = list.findLast(s => s.rest)?.rest;
+    if (!rest) continue;
+    const from = midnight(week, zone), to = midnight(week + 7 * DAY, zone), length = rest.minutes * MINUTE, ends = [-Infinity, ...shifts.map(s => s.end)], starts = [...shifts.map(s => s.start), Infinity];
+    if (starts.some((start, i) => start - ends[i] >= length && Math.min(start, to) - Math.max(ends[i], from) >= length / 2)) continue;
+    const due = list.filter(s => !s.paid), within = (s, at) => Math.max(0, Math.min(s.to, at + length) - Math.max(s.from, at)) / MINUTE;
+    let best = null;
+    for (const at of [from, to - length, ...due.flatMap(s => [s.from, s.to, s.from - length, s.to - length])].filter(t => t >= from && t <= to - length).sort((a, b) => a - b)) {
+      const minutes = due.reduce((v, s) => v + within(s, at), 0);
+      if (!best || minutes < best.minutes) best = { at, minutes };
+    }
+    if (best) for (const s of due) {
+      const minutes = within(s, best.at), key = `${s.shift.id}|${s.day}`;
+      if (minutes) found.set(key, { shift: s.shift, day: s.day, rest: s.rest, minutes: minutes + (found.get(key)?.minutes ?? 0) });
+    }
+  }
+  return [...found.values()];
+}
 /** The minutes off before a shift when its rule calls them too few, also when the shift is marked not to be paid for that. Otherwise null. */
 function restBefore(shifts, id, zone) {
   const clocked = validateShifts(shifts).map(s => s.id === id ? { ...s, noRestPay: false } : s);
@@ -426,7 +473,7 @@ function rowPeriods(shifts, job, weekStartsOn) {
     counted.begin(shift);
     for (const [from, to] of workedParts(shift)) for (let t = from; t < to;) {
       const span = stretch(t, to, job.timeZone), until = span.clock < dayStart ? Math.min(span.until, t + (dayStart - span.clock) * MINUTE) : span.until;
-      const n = (until - t) / MINUTE, { day } = workday(span), done = daily.get(day) ?? 0;
+      const n = (until - t) / MINUTE, { day } = workday(span, t), done = daily.get(day) ?? 0;
       if (rule.dailyBasis === "row") {
         const { key } = workPeriod(rule, day, weekStartsOn);
         gain.set(key, (gain.get(key) ?? 0) + tierExtra(rule.dailyOvertime, counted.at(t, "row")[0], n) - tierExtra(rule.dailyOvertime, done, n));
@@ -448,7 +495,7 @@ function normalizedLeave(entry) {
     const days = (dayStamp(entry.over?.endDay) - dayStamp(entry.over?.startDay)) / DAY;
     need(days >= 1 && days <= 366, "Invalid days that an amount is for");
   }
-  if (entry.rateCents !== undefined) integer(entry.rateCents, "leave hourly rate", 0, 100_000_000);
+  if (entry.rateCents !== undefined) hourlyRate(entry.rateCents, "leave hourly rate");
   need([undefined, true, false].includes(entry.countsTowardOvertime), "Invalid leave overtime setting");
   need([undefined, true, false].includes(entry.inAverage), "Invalid leave average setting");
   return entry;
@@ -456,7 +503,7 @@ function normalizedLeave(entry) {
 function normalizedShift(shift) {
   need(typeof shift.id === "string" && shift.id, "Shift ID required");
   validateRules(shift.rule);
-  if (shift.rateCents !== undefined) integer(shift.rateCents, "shift hourly rate", 0, 100_000_000);
+  if (shift.rateCents !== undefined) hourlyRate(shift.rateCents, "shift hourly rate");
   if (shift.multiplierBps !== undefined) integer(shift.multiplierBps, "shift multiplier", 10_000, 100_000);
   if (shift.minMinutes !== undefined) integer(shift.minMinutes, "minimum paid minutes", 1, 1440);
   if (shift.premiumIds !== undefined) need(Array.isArray(shift.premiumIds) && shift.premiumIds.every(v => typeof v === "string" && v) && new Set(shift.premiumIds).size === shift.premiumIds.length, "Invalid shift premiums");
@@ -532,6 +579,20 @@ function safeMoney(value) {
  *
  * rule.tippedMinimumCents is for a cash wage below the minimum wage, where tips make up the rest. Overtime then goes by the
  * minimum wage: what the cash wage is short of it (the tip credit) counts in the rate, without being paid (29 CFR 531.60).
+ *
+ * rule.tipTopUp: true pays what the tips of a work week are short of that credit, because the employer has to make up the difference
+ * (US DOL Fact Sheet 15). Tips are the extra payments of shifts with bonusInAverage: false. A week without any is left alone, since they
+ * weren't written down then, and so is one with a shift marked unconfirmed, whose tips nobody knows yet. It's a line of its own with
+ * tipShort, on the last shift of the week.
+ *
+ * apart: true on a premium takes its hours out of overtime altogether: they earn none and count toward no weekly limit. Ontario does that with
+ * hours that get premium pay on a public holiday (Employment Standards Act s. 32), and Alberta with general holidays.
+ *
+ * rule.weeklyRest {minutes, multiplierBps} is for British Columbia: 32 hours off in a row each week, or time and a half for the hours worked
+ * in the 32 that should have been free (Employment Standards Act s. 36). The law doesn't say which 32, so it's the stretch with the fewest
+ * hours that aren't paid that much already, like the 4 hours on Tuesday in the Employment Standards Branch's example. Overtime in that
+ * stretch settles it. Time off that runs into another week counts for the week that has at least half of those hours of it. The extra is a line
+ * of its own with weekRestMinutes, and stays out of the average.
  *
  * datesFrom moves the start of each date in dates: -60 is 11 PM the evening before, 420 is 7 AM. A date still
  * lasts 24 hours. byStart: true pays a premium for the whole shift when the shift starts in those hours.
@@ -612,7 +673,7 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
   if (actualGrossCents !== null) integer(actualGrossCents, "actual gross");
   const ordered = validateShifts(shifts), offDays = validateLeave(leave);
   const averaged = ordered.some(s => usesAverage(s.rule) || missedHours(s) && s.rule.missedBreakPay === "average");
-  const byRow = ordered.some(s => s.rule.dailyBasis === "row"), counted = byRow || ordered.some(s => s.rule.dailyBasis === "24h") ? dailyCounts() : null, resting = ordered.some(s => s.rule.shortRest);
+  const byRow = ordered.some(s => s.rule.dailyBasis === "row"), counted = byRow || ordered.some(s => s.rule.dailyBasis === "24h") ? dailyCounts() : null, resting = ordered.some(s => s.rule.shortRest), weekly32 = ordered.some(s => s.rule.weeklyRest), topUp = ordered.some(s => s.rule.tipTopUp);
   let earliest = -Infinity, latest = Infinity;
   if (period) {
     // Keep every work period that the pay period touches, with padding for UTC offsets and late work days.
@@ -623,9 +684,9 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
     const spans = ordered.map(s => [workPeriod(s.rule, before, weekStartsOn), workPeriod(s.rule, last, weekStartsOn)]);
     // A longer period can start mid-week, and the seventh day needs that whole week.
     earliest = Math.min(weekStart(before, weekStartsOn), ...spans.map(v => weekStart(new Date(v[0].start).toISOString().slice(0, 10), weekStartsOn))) - DAY;
-    latest = averaged || byRow ? Math.max(...spans.map(v => v[1].end)) + 2 * DAY : dayStamp(period.endDay) + DAY;
+    latest = averaged || byRow || weekly32 || topUp ? Math.max(weekStart(last, weekStartsOn) + 7 * DAY, ...spans.map(v => v[1].end)) + 2 * DAY : dayStamp(period.endDay) + DAY;
   }
-  // Per work period: minutes worked, those of them without overtime, and pay before overtime as (1/10,000 cent per hour) x minutes.
+  // Per work period: minutes worked, those of them without overtime, and pay before overtime as (millionths of a cent per hour) x minutes.
   // Fixed amounts that count over the regular minutes only are in `flat`. For "higher" also the
   // overtime minutes, the same weighted by (multiplier - 1), and what that overtime comes to on what each hour pays.
   const totalsOf = new Map();
@@ -653,6 +714,8 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
   const inRow = used.length && rowPremiums(used).length ? weekendRows(ordered.slice(0, first + used.length), used[0].start, job.timeZone) : null;
   const included = day => !period || (day >= period.startDay && day < period.endDay);
   let unpaidMinutes = 0, workedMinutes = 0, overtimeMinutes = 0, restMinutes = 0, leaveMinutes = 0, nextLeave = 0;
+  const stints = [], tipWeeks = new Map(); // for weeklyRest and tipTopUp, which need whole weeks
+  const tipWeek = day => { const key = weekStart(day, weekStartsOn); if (!tipWeeks.has(key)) tipWeeks.set(key, { owed: 0n, tips: 0n, open: false, last: null }); return tipWeeks.get(key); };
   function append(meta, exact, parts, minutes, averageOf = null) {
     const key = JSON.stringify([meta, averageOf]);
     let last = lines.at(-1);
@@ -669,7 +732,7 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
     for (; nextLeave < offDays.length && offDays[nextLeave].day <= day; nextLeave++) {
       const v = offDays[nextLeave];
       if (v.amountCents) { // money for the day itself, such as a stipend or pay for a certificate
-        const amount = BigInt(v.amountCents) * 600_000n;
+        const amount = BigInt(v.amountCents) * DENOM;
         if (averaged && v.inAverage) {
           const { startDay, endDay } = v.over ?? { startDay: v.day, endDay: plusDays(v.day, 1) }, days = BigInt((dayStamp(endDay) - dayStamp(startDay)) / DAY);
           for (let i = 0n; i < days; i++) addFixed(v.rule, plusDays(startDay, Number(i)), amount * (i + 1n) / days - amount * i / days);
@@ -677,7 +740,7 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
         if (included(v.day)) append({ leaveId: v.id, day: v.day, ruleVersion: v.rule.version, kind: "bonus" }, { ...blank(), bonus: amount }, [], 0);
         continue;
       }
-      const rateCents = v.rateCents ?? v.rule.rateCents, pay = BigInt(v.minutes) * BigInt(rateCents) * 10_000n;
+      const rateCents = v.rateCents ?? v.rule.rateCents, pay = BigInt(v.minutes) * times(rateCents, 10_000);
       if (averaged && v.inAverage) addToAverage(workPeriod(v.rule, v.day, weekStartsOn).key, 0, pay);
       if (!included(v.day) || !v.minutes) continue;
       leaveMinutes += v.minutes;
@@ -713,16 +776,17 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
         let step = (span.until - t) / MINUTE;
         const reach = (tiers, done) => { for (const v of tiers ?? []) if (v.afterMinutes > done) step = Math.min(step, v.afterMinutes - done); };
         for (const e of edges) if (e > span.clock) step = Math.min(step, e - span.clock);
-        const today = workday(span), key = workPeriod(rule, today.day, weekStartsOn).key;
+        const today = workday(span, t), key = workPeriod(rule, today.day, weekStartsOn).key;
         takeLeave(today.day);
         const seventh = Boolean(rule.seventhDayOvertime?.length) && (today.weekday - weekStartsOn + 7) % 7 === 6 &&
           [1, 2, 3, 4, 5, 6].every(n => daily.get(plusDays(today.day, -n)));
         const d = daily.get(today.day) ?? 0, w = weekly.get(key) ?? 0;
         const [done, room] = basis === "24h" || (basis === "row" && rows.has(key)) ? counted.at(t, basis) : [d, Infinity];
-        const dayFactor = Math.max(multiplier(rule.dailyOvertime, done), seventh ? multiplier(rule.seventhDayOvertime, d) : 10_000);
+        const outside = possible.some(({ p, whole }) => p.apart && (whole ?? coversTime(p, span)));
+        const dayFactor = outside ? 10_000 : Math.max(multiplier(rule.dailyOvertime, done), seventh ? multiplier(rule.seventhDayOvertime, d) : 10_000);
         const early = Boolean(rest) && t < cut.until;
-        const towardWeek = dayFactor === 10_000 && !(early ? rest.apart : replacesWeekly);
-        const due = Math.max(dayFactor, multiplier(rule.weeklyOvertime, w));
+        const towardWeek = !outside && dayFactor === 10_000 && !(early ? rest.apart : replacesWeekly);
+        const due = outside ? 10_000 : Math.max(dayFactor, multiplier(rule.weeklyOvertime, w));
         const own = extraPay && !early && (on !== "base" || due === 10_000) ? least : 10_000, owed = own > 10_000 ? due : Math.max(early ? rest.multiplierBps : least, due);
         const only = early && due === 10_000; // paid more for the short rest and nothing else
         step = Math.min(step, room, paidLeft);
@@ -733,8 +797,8 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
         daily.set(today.day, d + step);
         counted?.add(t, step);
         if (towardWeek) weekly.set(key, w + step);
-        const n = BigInt(step), { p, factor, either } = averaged || inPeriod ? extrasAt(possible, rule, span, owed, Math.max(owed, own), shift.paidExtras?.[paidIndex]?.premiumIds) : { p: [], factor: owed };
-        const base = BigInt(rule.rateCents) * BigInt(own), pays = p.reduce((v, a) => a.inAverage === false ? v : v + hourly(a, rule), base + BigInt(credit) * 10_000n), over = n * BigInt(factor - 10_000);
+        const n = BigInt(step), { p, factor, either } = averaged || inPeriod || rule.weeklyRest ? extrasAt(possible, rule, span, owed, Math.max(owed, own), shift.paidExtras?.[paidIndex]?.premiumIds) : { p: [], factor: owed };
+        const base = times(rule.rateCents, own), pays = p.reduce((v, a) => a.inAverage === false ? v : v + hourly(a, rule), base + times(credit, 10_000)), over = n * BigInt(factor - 10_000);
         if (averaged) {
           const sum = addToAverage(key, step, n * pays);
           if (owed === 10_000) sum.regular += n;
@@ -745,34 +809,47 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
           const byHour = over > 0n && (on === "hour" || on === "higher"), averageOf = over && usesAverage(rule) && !(only && on === "higher") ? { key, least: on === "higher" } : null;
           const parts = p.map(a => n * hourly(a, rule));
           append({ shiftId: shift.id, day, ruleVersion: rule.version, rateCents: rule.rateCents,
-            multiplierBps: factor, ...(only && over ? { rest: cut.off } : {}), ...(own > 10_000 ? { shiftMultiplierBps: own } : {}), ...(byHour && pays !== BigInt(rule.rateCents) * 10_000n ? { hourRateCents: safeMoney((pays + 5_000n) / 10_000n) } : credit && over && !averageOf ? { hourRateCents: rule.rateCents + credit } : {}), premiumIds: p.map(v => v.id), ...(either ? { either: only && either === "premium" ? "rest" : either } : {}), kind: "work" }, {
+            multiplierBps: factor, ...(only && over ? { rest: cut.off } : {}), ...(own > 10_000 ? { shiftMultiplierBps: own } : {}), ...(byHour && pays !== times(rule.rateCents, 10_000) ? { hourRateCents: safeMoney(divide(pays, UNIT)) } : credit && over && !averageOf ? { hourRateCents: rule.tippedMinimumCents } : {}), premiumIds: p.map(v => v.id), ...(either ? { either: only && either === "premium" ? "rest" : either } : {}), kind: "work" }, {
             base: n * base,
             // The average is only known at the end, so overtime that needs it is filled in below.
-            overtime: byHour ? (over * pays + 5_000n) / 10_000n : averageOf ? 0n : over * BigInt(rule.rateCents + credit),
+            overtime: byHour ? (over * pays + 5_000n) / 10_000n : averageOf ? 0n : n * times(rule.rateCents + credit, factor - 10_000),
             premium: parts.reduce((a, b) => a + b, 0n), bonus: 0n, leave: 0n
           }, parts, step, averageOf);
         }
+        if (weekly32) stints.push({ from: t, to: t + step * MINUTE, week: weekStart(span.day, weekStartsOn), shift, day, rest: rule.weeklyRest,
+          paid: !rule.weeklyRest || Math.max(factor, own) >= rule.weeklyRest.multiplierBps || p.some(a => a.dates && hourly(a, rule) >= times(rule.rateCents, rule.weeklyRest.multiplierBps - 10_000)) });
+        if (rule.tipTopUp && credit) { const v = tipWeek(today.day); v.owed += n * times(credit, 10_000); v.open ||= Boolean(shift.unconfirmed); v.last = { shift, day }; }
         t += step * MINUTE; span.clock += step; paidLeft -= step;
         if (!paidLeft) paidLeft = shift.paidExtras[++paidIndex]?.minutes ?? Infinity;
       }
     }
     if (shift.bonusCents) {
       const start = home ?? local(shift.start, job.timeZone), bonus = BigInt(shift.bonusCents) * DENOM;
-      if (averaged && shift.bonusInAverage !== false) addFixed(rule, workday(start).day, bonus);
+      if (rule.tipTopUp && credit && shift.bonusInAverage === false) tipWeek(workday(start, shift.start).day).tips += bonus;
+      if (averaged && shift.bonusInAverage !== false) addFixed(rule, workday(start, shift.start).day, bonus);
       if (included(start.day)) append({ shiftId: shift.id, day: start.day, ruleVersion: rule.version, kind: "bonus" }, { ...blank(), bonus }, [], 0);
     }
     const short = shift.minMinutes ? shift.minMinutes - workedParts(shift).reduce((v, [from, to]) => v + (to - from) / MINUTE, 0) : 0;
     if (short > 0) {
       const { day } = home ?? local(shift.start, job.timeZone);
-      if (included(day)) append({ shiftId: shift.id, day, ruleVersion: rule.version, kind: "bonus", minimumMinutes: short }, { ...blank(), bonus: BigInt(short) * BigInt(rule.rateCents) * BigInt(least) }, [], 0);
+      if (included(day)) append({ shiftId: shift.id, day, ruleVersion: rule.version, kind: "bonus", minimumMinutes: short }, { ...blank(), bonus: BigInt(short) * times(rule.rateCents, least) }, [], 0);
     }
     const missed = missedHours(shift);
     if (missed) {
-      const start = home ?? local(shift.start, job.timeZone), averageOf = rule.missedBreakPay === "average" ? { key: workPeriod(rule, workday(start).day, weekStartsOn).key, hours: missed } : null;
-      if (included(start.day)) append({ shiftId: shift.id, day: start.day, ruleVersion: rule.version, kind: "bonus", missedBreaks: missed, missedRateCents: rule.rateCents }, { ...blank(), bonus: BigInt(missed * rule.rateCents) * DENOM }, [], 0, averageOf);
+      const start = home ?? local(shift.start, job.timeZone), averageOf = rule.missedBreakPay === "average" ? { key: workPeriod(rule, workday(start, shift.start).day, weekStartsOn).key, hours: missed } : null;
+      if (included(start.day)) append({ shiftId: shift.id, day: start.day, ruleVersion: rule.version, kind: "bonus", missedBreaks: missed, missedRateCents: rule.rateCents }, { ...blank(), bonus: BigInt(missed * 60) * times(rule.rateCents, 10_000) }, [], 0, averageOf);
     }
   }
   takeLeave("9999-12-31");
+  /** Adds a line right after the others of its shift. */
+  function appendTo({ shift, day }, more, bonus) {
+    if (!included(day)) return;
+    const at = lines.lastIndexOf(lines.findLast(l => l.shiftId === shift.id)) + 1 || lines.length;
+    lines.splice(at, 0, { key: null, shiftId: shift.id, day, ruleVersion: shift.rule.version, kind: "bonus", ...more, exact: { ...blank(), bonus }, parts: [], minutes: 0, averageOf: null });
+  }
+  for (const { owed, tips, open, last } of tipWeeks.values()) if (tips && !open && owed > tips) appendTo(last, { tipShort: true }, owed - tips);
+  if (weekly32) for (const { shift, day, rest, minutes } of shortWeeks(stints, first ? [prepared(ordered[first - 1], job.timeZone), ...used] : used, job.timeZone))
+    appendTo({ shift, day }, { weekRestMinutes: minutes }, BigInt(minutes) * times(shift.rule.rateCents, rest.multiplierBps - 10_000));
   for (const line of lines) if (line.averageOf) {
     const t = totalsOf.get(line.averageOf.key);
     if (!t?.minutes) continue; // nothing was worked, so there is no average
@@ -781,7 +858,7 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
     if (line.averageOf.hours) {
       const n = BigInt(line.averageOf.hours * 60);
       line.exact.bonus = divide(n * pay, minutes) + divide(n * flat, regular);
-      line.missedRateCents = safeMoney(divide(pay * regular + flat * minutes, minutes * regular * 10_000n)); // rounded, for display only
+      line.missedRateCents = safeMoney(divide(pay * regular + flat * minutes, minutes * regular * UNIT)); // rounded, for display only
       continue;
     }
     let top = pay, whole = minutes * 10_000n;
@@ -792,8 +869,8 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
       delete line.hourRateCents;
     }
     line.exact.overtime = divide(BigInt(line.minutes) * BigInt(line.multiplierBps - 10_000) * top, whole) + divide(BigInt(line.minutes) * BigInt(line.multiplierBps) * flat, regular * 10_000n);
-    line.regularRateCents = safeMoney(divide(top, whole)); // rounded, for display only
-    if (flat) line.flatRateCents = safeMoney(divide(flat, regular * 10_000n)); // what the fixed amounts come to for each regular hour
+    line.regularRateCents = safeMoney(divide(top, whole * (UNIT / 10_000n))); // rounded, for display only
+    if (flat) line.flatRateCents = safeMoney(divide(flat, regular * UNIT)); // what the fixed amounts come to for each regular hour
   }
   // A pay stub rounds each kind of pay once, not every shift: 3 hours of a $5.75 differential are $17.25, however many shifts they
   // are spread over. So cents are handed out along each kind, and a kind's lines add up to its own rounded amount. The gross is the sum
@@ -805,7 +882,7 @@ function calculatePay({ job, shifts, leave = [], period = null, actualGrossCents
     const base = cents("base " + kind, exact.base), split = parts.map((v, i) => ({ id: line.premiumIds[i], cents: safeMoney(cents("premium " + line.premiumIds[i], v)) }));
     const more = safeMoney(cents("all " + kind, exact.base + exact.overtime) - base);
     const detail = { baseCents: safeMoney(base), overtimeCents: line.rest ? 0 : more, restCents: line.rest ? more : 0, premiumCents: split.reduce((v, p) => v + p.cents, 0),
-      bonusCents: safeMoney(cents(`bonus ${line.minimumMinutes ? "least" : line.missedBreaks ? "breaks" : "once"}`, exact.bonus)), leaveCents: safeMoney(cents("leave " + kind, exact.leave)) };
+      bonusCents: safeMoney(cents(`bonus ${line.minimumMinutes ? "least" : line.missedBreaks ? "breaks" : line.weekRestMinutes ? "week" : line.tipShort ? "tips" : "once"}`, exact.bonus)), leaveCents: safeMoney(cents("leave " + kind, exact.leave)) };
     return { ...line, ...detail, premiums: split };
   });
   const FIELDS = [...COMPONENTS.map(c => c + "Cents"), "restCents"], add = (list, field) => list.reduce((v, l) => v + l[field], 0);
@@ -943,7 +1020,7 @@ function checkExtras(job) {
       need(Array.isArray(t.breaks),"Invalid shift type breaks");
       for (const b of t.breaks) { wall(b?.from,"Invalid shift type break"); wall(b.to,"Invalid shift type break"); }
       need(t.premiumIds === undefined || (Array.isArray(t.premiumIds) && t.premiumIds.every(v=>typeof v==="string"&&v) && new Set(t.premiumIds).size===t.premiumIds.length),"Invalid shift type extras");
-      if (t.rateCents !== undefined) count(t.rateCents,1,100_000_000,"Invalid shift type rate");
+      if (t.rateCents !== undefined) need(typeof t.rateCents === "number" && t.rateCents >= 1 && t.rateCents <= 100_000_000 && Math.round(t.rateCents*100)/100 === t.rateCents,"Invalid shift type rate");
       if (t.multiplierBps !== undefined) count(t.multiplierBps,10_001,100_000,"Invalid shift type rate");
       if (t.minMinutes !== undefined) count(t.minMinutes,1,1440,"Invalid shift type minimum");
     }
@@ -1211,14 +1288,15 @@ function clean({ job, rule }) {
   const premiums = list(rule.premiums ?? [], 40, (p, i) => {
     const id = KNOWN.includes(p?.id) ? p.id : `r${i + 1}`;
     ids.set(p?.id, id);
-    return { id, name: named(p?.name ?? p?.id), ...pick(p, ["addCents", "percentBps", "perShift", "wholeShiftFrom", "hoursFrom", "byStart", "most", "notOvertime", "datesFrom", "datesFor", "inAverage", "orOvertime"]), ...(p.window ? { window: pick(p.window, ["start", "end"]) } : {}),
+    return { id, name: named(p?.name ?? p?.id), ...pick(p, ["addCents", "percentBps", "perShift", "wholeShiftFrom", "hoursFrom", "byStart", "most", "notOvertime", "datesFrom", "datesFor", "inAverage", "orOvertime", "apart"]), ...(p.window ? { window: pick(p.window, ["start", "end"]) } : {}),
       ...(p.week ? { week: pick(p.week, ["startDay", "start", "endDay", "end"]) } : {}), ...(p.weekendRow ? { weekendRow: pick(p.weekendRow, ["from", "onward"]) } : {}), ...(p.weekdays ? { weekdays: list(p.weekdays, 7, Number) } : {}), ...(p.dates ? { dates: list(p.dates, 400, String) } : {}) };
   });
   const out = { job: { name: named(job.name), ...pick(job, ["currency", "timeZone", "weekStartsOn", "shiftDay"]), schedule: pick(job.schedule, ["type", "anchorDay", "secondStartDay", "startDayOfMonth"]) },
-    rule: { ...pick(rule, ["premiumPolicy", "overtimeBase", "workdayStart", "dailyBasis", "roundMinutes", "tippedMinimumCents", "missedBreakPay", "flatExtras"]), dailyOvertime: tiers(rule.dailyOvertime ?? []), weeklyOvertime: tiers(rule.weeklyOvertime ?? []), premiums } };
+    rule: { ...pick(rule, ["premiumPolicy", "overtimeBase", "workdayStart", "dailyBasis", "roundMinutes", "tippedMinimumCents", "missedBreakPay", "flatExtras", "tipTopUp"]), dailyOvertime: tiers(rule.dailyOvertime ?? []), weeklyOvertime: tiers(rule.weeklyOvertime ?? []), premiums } };
   if (rule.seventhDayOvertime?.length) out.rule.seventhDayOvertime = tiers(rule.seventhDayOvertime);
   if (rule.workPeriod) out.rule.workPeriod = pick(rule.workPeriod, ["days", "anchorDay"]);
   if (rule.shortRest) out.rule.shortRest = pick(rule.shortRest, ["minutes", "multiplierBps", "only", "nextDay", "apart"]);
+  if (rule.weeklyRest) out.rule.weeklyRest = pick(rule.weeklyRest, ["minutes", "multiplierBps"]);
   if (job.payday) out.job.payday = pick(job.payday, ["daysAfter"]);
   if (job.autoBreak) out.job.autoBreak = pick(job.autoBreak, ["minutes", "afterMinutes"]);
   if (job.templates?.length) out.job.templates = list(job.templates, 40, (t, i) => {
@@ -1393,11 +1471,12 @@ function earningsCsv(report, {shifts = [], leave = [], timeZone = "UTC", names =
   const premium = id => l => l.premiums.find(p=>p.id===id)?.cents ?? 0;
   const rows = [["Date","Shift start","Shift end","Type","Hours","Hourly rate",...more("Shift multiplier"),"Overtime multiplier","Rate for overtime extra",...apart("One-time extras per regular hour"),
     "Base pay","Overtime extra",...tired("Short rest extra"),...ids.map(id=>names[id] ?? id),"One-time extra",...(off ? ["Paid time off"] : []),"Gross pay","Currency","Note"]];
+  const rate = cents => Math.round(cents*100)/10_000;
   for (const l of report.lines) {
     const s = byId.get(l.shiftId), v = offById.get(l.leaveId), work = l.kind === "work", overtime = work && l.multiplierBps > 10000 && !l.rest, times = l.rest ? l.multiplierBps : l.shiftMultiplierBps;
     const own = s ?? v, note = own?.note && !noted.has(own.id) ? (noted.add(own.id), own.note) : "";
-    rows.push([l.day,local(s?.start),local(s?.end),overtime ? "Overtime" : l.rest ? "Short rest" : l.shiftMultiplierBps ? "Higher rate" : work ? "Regular" : v ? leaveName(v) : l.kind === "leave" ? LEAVE_NAMES.other : l.minimumMinutes ? "Minimum pay" : l.missedBreaks ? `Missed break pay, ${l.missedBreaks}h` : "One-time extra",
-      l.kind === "bonus" ? "" : l.minutes/60,l.missedBreaks ? l.missedRateCents/100 : l.kind === "bonus" ? "" : l.rateCents/100,...more(times ? times/10000 : ""),overtime ? l.multiplierBps/10000 : "",
+    rows.push([l.day,local(s?.start),local(s?.end),overtime ? "Overtime" : l.rest ? "Short rest" : l.shiftMultiplierBps ? "Higher rate" : work ? "Regular" : v ? leaveName(v) : l.kind === "leave" ? LEAVE_NAMES.other : l.minimumMinutes ? "Minimum pay" : l.missedBreaks ? `Missed break pay, ${l.missedBreaks}h` : l.tipShort ? "Make-up pay for low tips" : l.weekRestMinutes ? "Not enough time off this week" : "One-time extra",
+      l.kind === "bonus" ? "" : l.minutes/60,l.missedBreaks ? rate(l.missedRateCents) : l.kind === "bonus" ? "" : rate(l.rateCents),...more(times ? times/10000 : ""),overtime ? l.multiplierBps/10000 : "",
       (v => v === undefined ? "" : v/100)(l.regularRateCents ?? l.hourRateCents),...apart(l.flatRateCents ? l.flatRateCents/100 : ""),l.baseCents/100,l.overtimeCents/100,...tired(l.restCents/100),
       ...ids.map(id=>premium(id)(l)/100),l.bonusCents/100,...(off ? [l.leaveCents/100] : []),l.grossCents/100,report.currency,note]);
   }
@@ -1712,7 +1791,8 @@ function federalLimit({ workPeriod, dailyOvertime, weeklyOvertime }) {
  * is credited toward it and stays out of the regular rate (29 CFR 778.203): those hours are overtime all the same. Extra pay for a short rest
  * between shifts isn't overtime, so its hours count here like any others.
  */
-function federalRule({ dailyBasis, seventhDayOvertime, flatExtras, shortRest, ...given }) {
+function federalRule({ dailyBasis, seventhDayOvertime, flatExtras, shortRest, weeklyRest, tipTopUp, ...own }) {
+  const given = own.premiums?.some(p => p.apart) ? { ...own, premiums: own.premiums.map(({ apart, ...p }) => p) } : own; // federal law counts holiday hours
   const instead = p => p.orOvertime && (p.percentBps ?? p.addCents / given.rateCents * 10_000) > HALF - 10_000;
   const rule = given.premiums?.some(instead) ? { ...given, premiums: given.premiums.map(p => instead(p) ? { ...p, orOvertime: false, inAverage: false } : p) } : given;
   const limit = federalLimit(rule), least = (tiers, from) => tiers?.length ? [{ afterMinutes: Math.max(from, tiers[0].afterMinutes), multiplierBps: Math.min(HALF, tiers[0].multiplierBps) }] : [];
@@ -2469,8 +2549,11 @@ const PLACES = {
 };
 /** The money that goes with a time zone, to start from. Dollars where the app doesn't know. */
 const currencyIn = zone => zone.startsWith("Australia/") ? "AUD" : Object.keys(PLACES).find(k => PLACES[k].split(" ").includes(zone)) ?? "USD";
-/** An hourly rate. The engine takes up to a million an hour. */
-const parseRate = text => { const v = parseMoney(text); return v !== null && v <= 100_000_000 ? v : null; };
+/** An hourly rate, with up to four decimals. The engine takes up to a million an hour. */
+const parseRate = text => {
+  const long = /^(.*\.\d\d)(\d{1,2})$/.exec(String(text ?? "").trim()), whole = parseMoney(long ? long[1] : text);
+  return whole === null || whole > 100_000_000 || long && whole === 100_000_000 ? null : long ? Math.round(whole * 100 + Number(long[2].padEnd(2, "0"))) / 100 : whole;
+};
 function parseHours(text) {
   const v = String(text ?? "").trim().replace(",", ".");
   if (!/^\d{1,3}(\.\d{1,2})?$/.test(v)) return null;
@@ -2500,8 +2583,13 @@ const minutesClock = n => `${String(Math.floor(n / 60)).padStart(2, "0")}:${Stri
 // ---------- Formatting ----------
 const formats = new Map(); // making a formatter takes far longer than using it
 const kept = (key, make) => formats.get(key) ?? (formats.set(key, make()), formats.get(key));
-const money = (cents, currency) => kept(currency, () => new Intl.NumberFormat("en-US", { style: "currency", currency,
-  currencyDisplay: "narrowSymbol" })).format(cents / 100);
+/** Whole dollars, for places as narrow as a day in the calendar. */
+const shortMoney = (cents, currency) => kept("short" + currency, () => new Intl.NumberFormat("en-US", { style: "currency", currency, currencyDisplay: "narrowSymbol", maximumFractionDigits: 0 })).format(cents / 100);
+/** Only an hourly rate can have parts of a cent, and shows them: $24.0385. */
+const money = (cents, currency) => { const part = !Number.isInteger(cents) && Math.round(cents * 100) / 100 === cents; return kept(currency + part, () => new Intl.NumberFormat("en-US", { style: "currency", currency,
+  currencyDisplay: "narrowSymbol", ...(part ? { maximumFractionDigits: 4 } : {}) })).format(cents / 100); };
+/** An hourly rate as it stands in a field. */
+const rateValue = cents => Number.isInteger(cents) ? (cents / 100).toFixed(2) : String(Math.round(cents * 100) / 10_000);
 /** style.decimal shows 7.5h, the way many pay stubs do, instead of 7h 30m. */
 const style = { decimal: false };
 const hours = min => style.decimal ? `${(min / 60).toLocaleString("en-US", { maximumFractionDigits: 2 })}h` : min > 0 && min < 60 ? `${min}m` : `${Math.floor(min / 60).toLocaleString("en-US")}h` + (min % 60 ? ` ${String(min % 60).padStart(2, "0")}m` : "");
@@ -2657,7 +2745,8 @@ const todayIn = book => localAt(book.job.timeZone).slice(0, 10);
 /** Days off up to today, or all of them for a projection. */
 const leaveFor = (book, planned) => planned ? book.leave : book.leave.filter(v => v.day <= todayIn(book));
 const run = (book, shifts, period, leave, job = book.job) => calculatePay({ job, shifts: around(shifts, period, job.timeZone), period, leave });
-const asWorked = s => ({ ...(s.iso ?? s), status: "actual" });
+/** As if it was worked. One that is still to come is marked, because nobody knows its tips yet. */
+const asWorked = s => ({ ...(s.iso ?? s), status: "actual", ...(s.status === "planned" ? { unconfirmed: true } : {}) });
 /** Worked shifts plus planned ones. A planned shift that clashes with one already counted is left out. */
 function projected(book) {
   return remember(book, "projected", () => {
@@ -2689,6 +2778,22 @@ const sum = (lines, name) => lines.reduce((v, l) => v + l[name], 0);
 function shiftTotals(lines) {
   return { lines, minutes: sum(lines, "minutes"), grossCents: sum(lines, "grossCents"),
     overtimeMinutes: lines.reduce((v, l) => v + (l.multiplierBps > 10_000 && !l.rest ? l.minutes : 0), 0), restMinutes: lines.reduce((v, l) => v + (l.rest ? l.minutes : 0), 0) };
+}
+/** What a planned shift that's going on right now comes to so far, if it's worked as planned. Null outside its hours. `now` in milliseconds. */
+function plannedMeter(shift, pay, zone, now) {
+  const start = Date.parse(shift.start), end = Date.parse(shift.end);
+  if (shift.status !== "planned" || now < start || now >= end || !pay?.lines.length) return null;
+  const counted = countedTimes(shift, zone), inside = (b, t) => Date.parse(b.start) <= t && t < Date.parse(b.end);
+  const until = (a, b) => Math.max(0, Math.min(now, Date.parse(b)) - Date.parse(a));
+  const worked = s => Math.max(0, until(s.start, s.end) - (s.breaks ?? []).reduce((v, b) => v + until(b.start, b.end), 0));
+  let left = worked(counted), cents = 0, line = null;
+  for (const l of pay.lines) if (l.kind === "work") {
+    const length = l.minutes * 60_000;
+    if (left >= length) { cents += l.grossCents; left -= length; continue; }
+    cents += Math.floor(l.grossCents * left / length); line = l; break;
+  }
+  const resting = (shift.breaks ?? []).some(b => inside(b, now));
+  return { cents, resting, hourlyCents: resting || !line ? 0 : Math.round(line.grossCents * 60 / line.minutes), overtime: Boolean(line) && line.multiplierBps > 10_000 && !line.rest, workedMs: worked(shift), leftMs: end - now, share: (now - start) / (end - start) };
 }
 /** Full pay for each shift that starts in the range, not cut at a pay period edge. Worked out by pay period, so a shift has the same cents on every screen. */
 function payByShift(book, fromDay, toDayExclusive) {
@@ -2737,7 +2842,7 @@ function clockNow(book, at = Date.now()) {
   const shift = clockedShift(book.ledger, at);
   if (!shift || Date.parse(shift.end) - Date.parse(shift.start) > 7 * DAY || clockClash(book.ledger, at)) return null;
   const rule = ruleFor(book.rules, localAt(book.job.timeZone, Date.parse(shift.start)).slice(0, 10));
-  return rule && { shift: { ...shift, rule }, ...previewShift(book, { ...shift, rule }) };
+  return rule && { shift: { ...shift, rule }, ...previewShift(book, { ...shift, rule, unconfirmed: true }) };
 }
 /** What one day off pays. */
 const leavePay = (book, entry) => calculatePay({ job: book.job, shifts: [], leave: [{ ...entry, rule: entry.rule ?? ruleFor(book.rules, entry.day) }] }).grossCents;
@@ -2849,7 +2954,7 @@ const overtimeRate = l => l.regularRateCents ?? l.hourRateCents;
 /** Regroups engine lines the way a US pay stub lists them. Rows always add up to grossCents. */
 function stubRows(result, rules, leave = []) {
   const work = new Map(), extra = new Map(), off = new Map();
-  let bonus = 0, least = 0, missed = null;
+  let bonus = 0, least = 0, tips = 0, week = 0, missed = null;
   for (const l of result.lines) {
     if (l.leaveId && l.kind === "bonus") {
       const label = leaveName(leave.find(v => v.id === l.leaveId)), o = off.get(label) ?? { kind: "bonus", label, minutes: null, cents: 0 };
@@ -2860,7 +2965,7 @@ function stubRows(result, rules, leave = []) {
       if (missed.rateCents !== l.missedRateCents) missed.rateCents = null;
       missed.minutes += l.missedBreaks * 60; missed.cents += l.grossCents; continue;
     }
-    if (l.kind === "bonus") { if (l.minimumMinutes) least += l.grossCents; else bonus += l.grossCents; continue; }
+    if (l.kind === "bonus") { if (l.minimumMinutes) least += l.grossCents; else if (l.tipShort) tips += l.grossCents; else if (l.weekRestMinutes) week += l.grossCents; else bonus += l.grossCents; continue; }
     if (l.kind === "leave") {
       const name = LEAVE_NAMES[leave.find(v => v.id === l.leaveId)?.kind ?? "other"], k = `${name}|${l.rateCents}`;
       const o = off.get(k) ?? { kind: "leave", label: name, multiplierBps: 10_000, rateCents: l.rateCents, minutes: 0, cents: 0 };
@@ -2880,6 +2985,8 @@ function stubRows(result, rules, leave = []) {
   rows.push(...extra.values(), ...off.values());
   if (missed) rows.push(missed);
   if (least) rows.push({ kind: "bonus", label: "Minimum pay for short shifts", minutes: null, cents: least });
+  if (week) rows.push({ kind: "bonus", label: "Extra for a week without enough time off", minutes: null, cents: week });
+  if (tips) rows.push({ kind: "bonus", label: "Make-up pay for low tips", minutes: null, cents: tips });
   if (bonus) rows.push({ kind: "bonus", label: "Tips and one-time extras", minutes: null, cents: bonus });
   return rows;
 }
@@ -3033,6 +3140,9 @@ function gapCauses(book, period, now, short) {
       if (inRow.weekendRow.onward) add("row-again", `Only the ${nth(inRow.weekendRow.from)} weekend in a row paid extra, not the ones right after it`, all(changeRow(({ onward, ...way }) => way)), { setting: "rules", form: { rowThen: "again" } });
       if (!inRow.orOvertime && now.lines.some(l => l.multiplierBps > 10_000 && l.premiumIds?.includes(inRow.id))) add("row-either", "Overtime and the extra for weekends in a row not both paid for the same hours", all(changePremium(inRow.id, x => ({ ...x, orOvertime: true }))), { setting: "rules", form: { rowOt: "one" } });
     }
+    if (now.lines.some(l => l.weekRestMinutes)) add("week-rest", "No extra for a week without enough time off in a row", all(patch({ weeklyRest: undefined })), { setting: "rules", form: { wrest: false } });
+    if (now.lines.some(l => l.tipShort)) add("tip-short", "Low tips not made up to the minimum wage", all(patch({ tipTopUp: undefined })), { setting: "rules", form: { tipTop: "no" } });
+    if (job.currency === "CAD" && overtime && main && !main.apart && paid(main)) add("holiday-apart", "Hours with the holiday extra not counted toward overtime", all(changeKind("holiday", x => ({ ...x, apart: true, orOvertime: undefined }))), { setting: "rules", form: { holOt: "apart" } });
     const missed = inside.filter(s => now.lines.some(l => l.shiftId === s.id && l.missedBreaks));
     if (missed.length > 1) add("missed-all", "No pay for missed breaks on any shift", all(({ missedBreaks, ...x }) => x));
     if (missed.some(s => s.rule.missedBreakPay === "average")) add("missed-base", "Missed break pay worked out on your base rate only, without differentials or extras", all(patch({ missedBreakPay: "base" })));
@@ -3071,6 +3181,7 @@ function gapCauses(book, period, now, short) {
     for (const p of stubs) { const missing = periodPay(book, p).differenceCents; if (missing > 100) add("back:" + p.startDay, `Back pay for ${periodText(p)}`, keep, { plus: missing }); }
     if (off.some(v => v.minutes && !v.countsTowardOvertime)) add("leave-ot", "Paid time off counted toward overtime", keep, { editLeave: list => list.map(v => v.kind === "oncall" ? v : { ...v, countsTowardOvertime: true }) });
     if (now.lines.some(l => l.either) && some(r => r.premiums?.some(p => p.orOvertime && !p.weekendRow))) add("either", "Overtime and the holiday extra both paid for the same hours", all(s => patch({ premiums: s.rule.premiums.map(p => p.weekendRow ? p : { ...p, orOvertime: undefined }) })(s)), { setting: "rules", form: { holOt: "both" } });
+    if (main?.apart && paid(main)) add("holiday-count", "Hours with the holiday extra counted toward overtime too", all(changeKind("holiday", ({ apart, ...x }) => x)), { setting: "rules", form: { holOt: "both" } });
     // US rules let an employer leave the unworked part of a call-back out of the average (29 CFR 778.220). Some count it all the same.
     const unworked = new Map(now.lines.filter(l => l.minimumMinutes).map(l => [l.shiftId, l.bonusCents]));
     if (unworked.size && raised && some(usesAverage)) add("minimum-avg", "The unworked part of a minimum counted in your overtime rate too", shifts => shifts.map(s => { if (!unworked.has(s.id) || s.bonusInAverage === false) return s; const { minMinutes, ...x } = s; return { ...x, bonusCents: (s.bonusCents ?? 0) + unworked.get(s.id) }; }));
@@ -3205,7 +3316,7 @@ function rankGap(candidates, expectedCents, paidCents, slip = 0) {
   return [...groups.values()].sort((a, b) => a.off - b.off || a.days.length - b.days.length);
 }
 
-return Object.assign($e, { addDays, dayDiff, weekdayOf, isDay, isClock, localAt, periodFor, nextPeriod, prevPeriod, countsIn, parseMoney, currencyIn, parseRate, parseHours, fitBreaks, fitsType, parseMultiplier, clockMinutes, minutesClock, money, style, hours, dateText, clockText, periodText, factorText, regularName, parsePercent, extraText, usHolidays, holidayName, holidayKey, nextHolidays, HOLIDAY_SETS, isHoliday, holidaySetName, holidaysDue, addHolidays, sameRule, openBook, ruleFor, latestRule, stubFor, paidFor, instantOf, foldOf, changeJob, rateBefore, changesFrom, todayIn, periodPay, longWithoutOvertime, shiftTotals, payByShift, shortRestBefore, weekendRowOf, previewShift, shiftWorth, clockNow, leavePay, checkRule, placeBreak, checkDraft, premiumName, overtimeRate, stubRows, compareRows, segments, backPay, backText, nth, gapCandidates, inMyWords, roundingRoom, roundingWhy, searchGap, rankGap }); })();
+return Object.assign($e, { addDays, dayDiff, weekdayOf, isDay, isClock, localAt, periodFor, nextPeriod, prevPeriod, countsIn, parseMoney, currencyIn, parseRate, parseHours, fitBreaks, fitsType, parseMultiplier, clockMinutes, minutesClock, shortMoney, money, rateValue, style, hours, dateText, clockText, periodText, factorText, regularName, parsePercent, extraText, usHolidays, holidayName, holidayKey, nextHolidays, HOLIDAY_SETS, isHoliday, holidaySetName, holidaysDue, addHolidays, sameRule, openBook, ruleFor, latestRule, stubFor, paidFor, instantOf, foldOf, changeJob, rateBefore, changesFrom, todayIn, periodPay, longWithoutOvertime, shiftTotals, plannedMeter, payByShift, shortRestBefore, weekendRowOf, previewShift, shiftWorth, clockNow, leavePay, checkRule, placeBreak, checkDraft, premiumName, overtimeRate, stubRows, compareRows, segments, backPay, backText, nth, gapCandidates, inMyWords, roundingRoom, roundingWhy, searchGap, rankGap }); })();
 $m["ui/words.mjs"] = (() => { const $e = {};
 // Pay rules in plain words: for a coworker who gets them, for the report, and for the page that opens a shared code.
 const c = $m["ui/core.mjs"];
@@ -3229,7 +3340,7 @@ function extraWords(p, currency, time) {
   if (p.most === "hours") when.push("on shifts with more than half of their hours in that time");
   if (p.byStart) when.push("for the whole shift, if it starts in that time");
   if (p.weekendRow) when.push(p.weekendRow.onward ? `from the ${c.nth(p.weekendRow.from)} weekend in a row on, until a weekend off` : `on the ${c.nth(p.weekendRow.from)} weekend in a row, after which the count starts over`);
-  return `${c.extraText(p, currency)} more an hour${when.length ? `, ${when.join(", ")}` : ""}${p.orOvertime ? ". An overtime hour gets this or overtime, whichever is more" : ""}${p.notOvertime ? ". Not paid on hours at time and a half or more" : ""}`;
+  return `${c.extraText(p, currency)} more an hour${when.length ? `, ${when.join(", ")}` : ""}${p.orOvertime ? ". An overtime hour gets this or overtime, whichever is more" : ""}${p.apart ? ". These hours don't count toward overtime" : ""}${p.notOvertime ? ". Not paid on hours at time and a half or more" : ""}`;
 }
 /** What a pay rule says about overtime and extra pay: [name, words] pairs. The hourly rate isn't in it. */
 function ruleWords(rule, { currency = "USD", time = v => c.clockText(v) } = {}) {
@@ -3240,9 +3351,10 @@ function ruleWords(rule, { currency = "USD", time = v => c.clockText(v) } = {}) 
   if (last.length) out.push(["Seventh day", `${x(last[0])} when you work all seven days of a work week${last[1] ? `, ${x(last[1])} after ${hoursOf(last[1].afterMinutes)}` : ""}`]);
   if (out.length) out.push(["Overtime is based on", { regularRate: `average pay ${rule.workPeriod ? `over the ${rule.workPeriod.days} days` : "that week"}`, base: "the base rate only" }[rule.overtimeBase ?? "base"] ?? "each hour's own pay"]);
   if (rule.flatExtras) out.push(["One-time extras", "for overtime they count over the regular hours only, as in California"]);
-  if (rule.tippedMinimumCents) out.push(["Tipped wage", `overtime goes by a minimum wage of ${c.money(rule.tippedMinimumCents, currency)}`]);
+  if (rule.tippedMinimumCents) out.push(["Tipped wage", `overtime goes by a minimum wage of ${c.money(rule.tippedMinimumCents, currency)}${rule.tipTopUp ? ", and your employer makes up tips that are too low for it" : ""}`]);
   const rest = rule.shortRest;
   if (rest) out.push(["Short rest", `${x(rest)} ${rest.only ? "until" : "for the whole shift, if it starts before"} you've had ${hoursOf(rest.minutes)} off${rest.nextDay ? ", but not between two shifts on one day" : ""}${rest.apart && week.length ? ". These hours don't count toward weekly overtime" : ""}`]);
+  if (rule.weeklyRest) out.push(["Weekly rest", `${x(rule.weeklyRest)} for hours you should have had off, in a week without ${hoursOf(rule.weeklyRest.minutes)} off in a row`]);
   for (const p of rule.premiums ?? []) out.push([p.name ?? p.id, extraWords(p, currency, time)]);
   if (rule.premiumPolicy === "highest" && (rule.premiums ?? []).length > 1) out.push(["When two extras overlap", "only the higher one is paid"]);
   if (rule.missedBreakPay) out.push(["Missed breaks", `an hour of pay for a missed meal break and one for missed rest breaks, at ${rule.missedBreakPay === "average" ? rule.workPeriod ? `the average pay over the ${rule.workPeriod.days} days` : "the average pay of that week" : "the base rate"}`]);
